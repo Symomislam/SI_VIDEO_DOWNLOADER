@@ -12,3 +12,9 @@ logs/*
 storage/
 logs/
 backups/
+
+# Old development backups
+.si_support_backups/
+*.backup
+*.bak
+*.backup_*
