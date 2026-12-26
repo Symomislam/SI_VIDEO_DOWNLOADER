@@ -1,0 +1,460 @@
+            if not message:
+                message = "yt-dlp exited with code " + str(return_code)
+            await fail_audio_job(job_id, message, database)
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            await _notify(progress_callback, {
+                "job_id": job_id,
+                "status": "failed",
+            })
+            return {
+                "ok": False,
+                "reason": "download_failed",
+                "error": message,
+            }
+
+        if output_file is None:
+            candidates = [
+                item for item in temp_dir.rglob("*")
+                if item.is_file()
+                and not item.name.endswith((".part", ".ytdl"))
+                and item.suffix.lower() == "." + output_format
+            ]
+            if candidates:
+                output_file = max(
+                    candidates,
+                    key=lambda item: item.stat().st_size,
+                )
+
+        if output_file is None or not output_file.is_file():
+            raise RuntimeError(
+                "Audio conversion completed but output file was not found."
+            )
+
+        resolved_file = output_file.resolve()
+        try:
+            resolved_file.relative_to(temp_dir)
+        except ValueError:
+            raise RuntimeError(
+                "Audio output escaped its temporary folder."
+            )
+
+        if resolved_file.stat().st_size <= 0:
+            raise RuntimeError("Downloaded audio file is empty.")
+
+        if resolved_file.suffix.lower() != "." + output_format:
+            raise RuntimeError(
+                "Audio output extension does not match requested format."
+            )
+
+        final_dir.mkdir(parents=True, exist_ok=True)
+        destination = final_dir / resolved_file.name
+
+        if destination.exists():
+            destination = final_dir / (
+                resolved_file.stem + "_" + str(job_id) + resolved_file.suffix
+            )
+
+        shutil.move(str(resolved_file), str(destination))
+
+        completed = await complete_audio_job(
+            job_id,
+            str(destination),
+            database,
+        )
+        if not completed:
+            destination.unlink(missing_ok=True)
+            raise RuntimeError("Audio job state changed before completion.")
+
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+        await _notify(progress_callback, {
+            "job_id": job_id,
+            "status": "completed",
+            "file_path": str(destination),
+        })
+
+        return {
+            "ok": True,
+            "job_id": job_id,
+            "file_path": str(destination),
+            "status": "completed",
+        }
+
+    except asyncio.CancelledError:
+        if process is not None:
+            await _stop_process(process)
+        await _set_audio_cancelled(job_id, database)
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
+
+    except Exception as exc:
+        if process is not None:
+            await _stop_process(process)
+
+        await fail_audio_job(job_id, str(exc), database)
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+        await _notify(progress_callback, {
+            "job_id": job_id,
+            "status": "failed",
+        })
+
+        return {
+            "ok": False,
+            "reason": "engine_error",
+            "error": str(exc)[:1000],
+        }
+
+
+==================================================
+FILE: services/downloader/audio_format_selector.py
+==================================================
+"""SI VIDEO DOWNLOADER - real audio format selection."""
+
+def _positive_number(value):
+    try:
+        number = float(value)
+        return number if number > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _positive_size(value):
+    number = _positive_number(value)
+    return int(number) if number is not None else None
+
+
+def build_audio_options(media_info):
+    """
+    Return only audio formats reported by the source.
+    Prefer audio-only formats and higher available audio bitrates.
+    """
+    raw_formats = media_info.get("formats") or []
+    grouped = {}
+
+    for item in raw_formats:
+        if not isinstance(item, dict):
+            continue
+
+        format_id = str(item.get("format_id") or "").strip()
+        if not format_id:
+            continue
+
+        codec = str(item.get("acodec") or "").strip()
+        has_audio = item.get("has_audio")
+
+        if codec.lower() in ("", "none") and not has_audio:
+            continue
+
+        ext = str(item.get("ext") or "").strip().lower()
+        bitrate = (
+            _positive_number(item.get("abr"))
+            or _positive_number(item.get("tbr"))
+        )
+        size = (
+            _positive_size(item.get("filesize"))
+            or _positive_size(item.get("filesize_approx"))
+        )
+
+        has_video = (
+            str(item.get("vcodec") or "").strip().lower()
+            not in ("", "none")
+        )
+
+        candidate = {
+            "format_id": format_id,
+            "ext": ext or "unknown",
+            "abr": round(bitrate) if bitrate else None,
+            "filesize": size,
+            "audio_codec": codec or "unknown",
+            "has_video": has_video,
+            "format_selector": format_id,
+        }
+
+        score = (
+            not has_video,
+            bitrate or 0,
+            size or 0,
+        )
+
+        current = grouped.get(format_id)
+        if current is None or score > current["_score"]:
+            candidate["_score"] = score
+            grouped[format_id] = candidate
+
+    options = []
+
+    for item in grouped.values():
+        item = dict(item)
+        item.pop("_score", None)
+
+        bitrate_text = (
+            f'{item["abr"]} kbps'
+            if item["abr"] else "Bitrate unknown"
+        )
+        item["label"] = f'{bitrate_text} • {item["ext"].upper()}'
+        options.append(item)
+
+    options.sort(
+        key=lambda item: (
+            item["abr"] or 0,
+            not item["has_video"],
+            item["filesize"] or 0,
+        ),
+        reverse=True,
+    )
+
+    return options
+
+
+def get_audio_option(media_info, format_id):
+    """Return a matching real source format, or None."""
+    requested = str(format_id or "").strip()
+    if not requested:
+        return None
+
+    for item in build_audio_options(media_info):
+        if item["format_id"] == requested:
+            return item
+
+    return None
+
+
+def get_audio_format_summary(media_info):
+    """Return actual audio extensions found in source formats."""
+    extensions = set()
+
+    for item in build_audio_options(media_info):
+        if item["ext"] != "unknown":
+            extensions.add(item["ext"])
+
+    return sorted(extensions)
+
+
+==================================================
+FILE: services/downloader/audio_job_manager.py
+==================================================
+"""Dedicated SQLite job manager for SI audio downloads."""
+
+import aiosqlite
+from pathlib import Path
+from config.settings import get_settings
+
+
+def _db_path(db_path=None):
+    return str(db_path or get_settings().database_path)
+
+
+async def initialize_audio_database(db_path=None):
+    path = _db_path(db_path)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+
+    async with aiosqlite.connect(path) as db:
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS si_audio_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                platform TEXT NOT NULL,
+                source_url TEXT NOT NULL,
+                quality TEXT,
+                output_format TEXT NOT NULL DEFAULT 'mp3',
+                status TEXT NOT NULL DEFAULT 'queued',
+                progress REAL NOT NULL DEFAULT 0,
+                downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                total_bytes INTEGER,
+                speed REAL,
+                eta INTEGER,
+                file_path TEXT,
+                error_message TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                started_at TEXT,
+                completed_at TEXT,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_si_audio_user_created
+            ON si_audio_jobs(user_id, created_at)
+        """)
+        await db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_si_audio_queue
+            ON si_audio_jobs(status, created_at, id)
+        """)
+        await db.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_si_audio_no_duplicate
+            ON si_audio_jobs(user_id, source_url)
+            WHERE status IN ('queued','running','cancel_requested')
+        """)
+        await db.commit()
+
+
+async def create_audio_job(
+    user_id, platform, source_url, quality=None,
+    output_format="mp3", db_path=None
+):
+    if not isinstance(user_id, int) or user_id <= 0:
+        raise ValueError("Invalid user ID")
+
+    platform = str(platform).strip().lower()
+    source_url = str(source_url).strip()
+    output_format = str(output_format).strip().lower()
+
+    if not platform or not source_url:
+        raise ValueError("Platform and URL are required")
+
+    if output_format not in ("mp3", "m4a", "opus", "wav", "flac"):
+        raise ValueError("Unsupported audio output format")
+
+    async with aiosqlite.connect(_db_path(db_path)) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        async with db.execute("""
+            SELECT id,status FROM si_audio_jobs
+            WHERE user_id=? AND source_url=?
+            AND status IN ('queued','running','cancel_requested')
+            LIMIT 1
+        """, (user_id, source_url)) as cur:
+            old = await cur.fetchone()
+
+        if old:
+            await db.commit()
+            return {
+                "created": False,
+                "duplicate": True,
+                "job_id": old[0],
+                "status": old[1],
+            }
+
+        cur = await db.execute("""
+            INSERT INTO si_audio_jobs(
+                user_id,platform,source_url,quality,output_format,status
+            ) VALUES(?,?,?,?,?,'queued')
+        """, (user_id, platform, source_url, quality, output_format))
+
+        job_id = cur.lastrowid
+        await db.commit()
+
+        return {
+            "created": True,
+            "duplicate": False,
+            "job_id": job_id,
+            "status": "queued",
+        }
+
+
+async def get_audio_job(job_id, db_path=None):
+    async with aiosqlite.connect(_db_path(db_path)) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM si_audio_jobs WHERE id=?", (job_id,)
+        ) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+
+async def claim_next_audio_job(db_path=None):
+    async with aiosqlite.connect(_db_path(db_path)) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        async with db.execute("""
+            SELECT id FROM si_audio_jobs
+            WHERE status='queued'
+            ORDER BY created_at,id LIMIT 1
+        """) as cur:
+            row = await cur.fetchone()
+
+        if not row:
+            await db.commit()
+            return None
+
+        job_id = row[0]
+        await db.execute("""
+            UPDATE si_audio_jobs
+            SET status='running',
+                started_at=CURRENT_TIMESTAMP,
+                updated_at=CURRENT_TIMESTAMP
+            WHERE id=? AND status='queued'
+        """, (job_id,))
+
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM si_audio_jobs WHERE id=?", (job_id,)
+        ) as cur:
+            result = await cur.fetchone()
+
+        await db.commit()
+        return dict(result) if result else None
+
+
+async def update_audio_progress(
+    job_id, downloaded_bytes, total_bytes=None,
+    speed=None, eta=None, db_path=None
+):
+    downloaded = max(0, int(downloaded_bytes))
+    total = int(total_bytes) if total_bytes and int(total_bytes) > 0 else None
+    progress = min(100.0, downloaded * 100.0 / total) if total else 0.0
+
+    async with aiosqlite.connect(_db_path(db_path)) as db:
+        cur = await db.execute("""
+            UPDATE si_audio_jobs SET
+                downloaded_bytes=?,total_bytes=?,progress=?,
+                speed=?,eta=?,updated_at=CURRENT_TIMESTAMP
+            WHERE id=? AND status='running'
+        """, (downloaded, total, progress, speed, eta, job_id))
+        await db.commit()
+        return cur.rowcount > 0
+
+
+async def complete_audio_job(job_id, file_path, db_path=None):
+    async with aiosqlite.connect(_db_path(db_path)) as db:
+        cur = await db.execute("""
+            UPDATE si_audio_jobs SET
+                status='completed',progress=100,file_path=?,
+                completed_at=CURRENT_TIMESTAMP,
+                updated_at=CURRENT_TIMESTAMP
+            WHERE id=? AND status='running'
+        """, (str(file_path), job_id))
+        await db.commit()
+        return cur.rowcount > 0
+
+
+async def fail_audio_job(job_id, error_message, db_path=None):
+    async with aiosqlite.connect(_db_path(db_path)) as db:
+        cur = await db.execute("""
+            UPDATE si_audio_jobs SET
+                status='failed',error_message=?,
+                completed_at=CURRENT_TIMESTAMP,
+                updated_at=CURRENT_TIMESTAMP
+            WHERE id=? AND status IN ('running','queued')
+        """, (str(error_message or "Unknown error")[:1000], job_id))
+        await db.commit()
+        return cur.rowcount > 0
+
+
+async def cancel_audio_job(job_id, user_id, db_path=None):
+    async with aiosqlite.connect(_db_path(db_path)) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        async with db.execute("""
+            SELECT status FROM si_audio_jobs
+            WHERE id=? AND user_id=?
+        """, (job_id, user_id)) as cur:
+            row = await cur.fetchone()
+
+        if not row:
+            await db.commit()
+            return {"ok": False, "reason": "not_found"}
+
+        if row[0] == "queued":
+            status = "cancelled"
+        elif row[0] == "running":
+            status = "cancel_requested"
+        else:
+            await db.commit()
+            return {
+                "ok": False,
+                "reason": "not_cancellable",
+                "status": row[0],
+            }
+
+        await db.execute("""
+            UPDATE si_audio_jobs SET
+                status=?,updated_at=CURRENT_TIMESTAMP
+            WHERE id=? AND user_id=?

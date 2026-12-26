@@ -1,0 +1,460 @@
+        """, (status, job_id, user_id))
+        await db.commit()
+        return {"ok": True, "status": status}
+
+
+async def recover_interrupted_audio_jobs(db_path=None):
+    async with aiosqlite.connect(_db_path(db_path)) as db:
+        await db.execute("""
+            UPDATE si_audio_jobs SET
+                status='queued',started_at=NULL,
+                updated_at=CURRENT_TIMESTAMP
+            WHERE status='running'
+        """)
+        cur = await db.execute("""
+            UPDATE si_audio_jobs SET
+                status='cancelled',
+                completed_at=CURRENT_TIMESTAMP,
+                updated_at=CURRENT_TIMESTAMP
+            WHERE status='cancel_requested'
+        """)
+        await db.commit()
+        return cur.rowcount
+
+
+==================================================
+FILE: services/downloader/audio_media_info.py
+==================================================
+"""SI VIDEO DOWNLOADER - dedicated audio media analyzer."""
+
+import asyncio
+from typing import Any
+
+from services.downloader.link_validator import validate_video_url
+from services.downloader.platform_detector import detect_platform
+
+
+class AudioMediaInfoError(RuntimeError):
+    """Raised when audio information cannot be extracted."""
+
+
+def _positive_number(value):
+    try:
+        number = float(value)
+        return number if number > 0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _positive_size(value):
+    number = _positive_number(value)
+    return int(number) if number is not None else None
+
+
+def _normalize_audio_info(info: dict[str, Any], url: str) -> dict[str, Any]:
+    if not isinstance(info, dict):
+        raise AudioMediaInfoError("Invalid media information received.")
+
+    if info.get("_type") in ("playlist", "multi_video"):
+        raise AudioMediaInfoError("Playlist links are not supported.")
+
+    audio_formats = []
+    seen = set()
+
+    for item in info.get("formats") or []:
+        if not isinstance(item, dict):
+            continue
+
+        format_id = str(item.get("format_id") or "").strip()
+        acodec = str(item.get("acodec") or "").strip()
+        vcodec = str(item.get("vcodec") or "").strip()
+
+        if not format_id or acodec.lower() in ("", "none"):
+            continue
+
+        has_video = vcodec.lower() not in ("", "none")
+        ext = str(item.get("ext") or "").strip().lower()
+        abr = _positive_number(item.get("abr"))
+        tbr = _positive_number(item.get("tbr"))
+        bitrate = abr or tbr
+
+        filesize = (
+            _positive_size(item.get("filesize"))
+            or _positive_size(item.get("filesize_approx"))
+        )
+
+        key = (format_id, acodec, ext, has_video)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        audio_formats.append({
+            "format_id": format_id,
+            "acodec": acodec,
+            "vcodec": vcodec or "none",
+            "ext": ext or "unknown",
+            "abr": round(abr) if abr else None,
+            "tbr": round(tbr) if tbr else None,
+            "bitrate": round(bitrate) if bitrate else None,
+            "filesize": filesize,
+            "has_audio": True,
+            "has_video": has_video,
+        })
+
+    if not audio_formats:
+        raise AudioMediaInfoError("No supported audio stream was found.")
+
+    duration = _positive_number(info.get("duration"))
+    duration = int(duration) if duration is not None else None
+
+    platform_data = detect_platform(url)
+    if isinstance(platform_data, dict):
+        platform_key = str(platform_data.get("key") or "other")
+        platform_name = str(platform_data.get("name") or "Other")
+    else:
+        platform_key = str(platform_data or "other")
+        platform_name = platform_key.title()
+
+    return {
+        "title": str(info.get("title") or "Untitled")[:300],
+        "thumbnail": info.get("thumbnail"),
+        "duration": duration,
+        "uploader": str(info.get("uploader") or "")[:150],
+        "webpage_url": info.get("webpage_url") or url,
+        "platform": platform_key,
+        "platform_name": platform_name,
+        "extractor": str(info.get("extractor_key") or ""),
+        "filesize": (
+            _positive_size(info.get("filesize"))
+            or _positive_size(info.get("filesize_approx"))
+        ),
+        "formats": audio_formats,
+        "audio_format_count": len(audio_formats),
+    }
+
+
+def _extract_audio_info(url: str) -> dict[str, Any]:
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise AudioMediaInfoError(
+            "yt-dlp is not installed."
+        ) from exc
+
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "socket_timeout": 25,
+        "extract_flat": False,
+        "ignoreerrors": False,
+    }
+
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as exc:
+        raise AudioMediaInfoError(
+            f"Could not analyze audio source: {str(exc)[:400]}"
+        ) from exc
+
+    return _normalize_audio_info(info, url)
+
+
+async def extract_audio_media_info(url: str) -> dict[str, Any]:
+    """Validate and analyze a URL without downloading media."""
+    try:
+        safe_url = validate_video_url(url)
+    except Exception as exc:
+        raise AudioMediaInfoError(
+            f"Invalid media URL: {str(exc)[:300]}"
+        ) from exc
+
+    return await asyncio.to_thread(_extract_audio_info, safe_url)
+
+
+==================================================
+FILE: services/downloader/audio_progress_display.py
+==================================================
+"""Premium progress display for SI Audio Downloader."""
+
+from services.downloader.progress_display import (
+    RGB_DOTS, DIM_DOT, SEGMENT_COUNT,
+    calculate_progress, render_progress_dots,
+    format_bytes, format_speed, format_eta, _stat_card,
+)
+
+
+def render_audio_progress_message(data, frame=0):
+    result = calculate_progress(data)
+    status = str(data.get("status") or "running").upper()
+
+    percentage = (
+        f'{result["percentage"]:.1f}%'
+        if result["known"] else "Calculating..."
+    )
+    total = (
+        format_bytes(result["total_bytes"])
+        if result["total_bytes"] is not None else "Calculating..."
+    )
+    eta = "00:00" if status == "COMPLETED" else format_eta(data.get("eta"))
+
+    if status == "COMPLETED":
+        status_icon = "✅"
+    elif status in ("FAILED", "ERROR"):
+        status_icon = "❌"
+    elif status in ("CANCELLED", "CANCEL_REQUESTED"):
+        status_icon = "⛔"
+    else:
+        status_icon = "⚡"
+
+    cards = [
+        _stat_card("🎵", "𝗗𝗢𝗪𝗡𝗟𝗢𝗔𝗗𝗘𝗗 𝗔𝗨𝗗𝗜𝗢",
+                   format_bytes(result["downloaded_bytes"]), "Received Audio Data"),
+        _stat_card("⚡", "𝗧𝗥𝗔𝗡𝗦𝗙𝗘𝗥 𝗦𝗣𝗘𝗘𝗗",
+                   format_speed(data.get("speed")), "Live Audio Transfer Rate"),
+        _stat_card("📦", "𝗧𝗢𝗧𝗔𝗟 𝗔𝗨𝗗𝗜𝗢 𝗦𝗜𝗭𝗘",
+                   total, "Complete Audio File Size"),
+        _stat_card("⏳", "𝗧𝗜𝗠𝗘 𝗥𝗘𝗠𝗔𝗜𝗡𝗜𝗡𝗚",
+                   eta, "Estimated Remaining Time"),
+    ]
+
+    lines = [
+        "✦ <b>SI AUDIO DOWNLOADER</b> ✦",
+        "<b>⚡ SI RGB QUANTUM ENGINE ⚡</b>",
+        "",
+        status_icon + " <b>STATUS: " + status + "</b>",
+        "💠 <b>DOWNLOAD PROGRESS: " + percentage + "</b>",
+        "",
+        render_progress_dots(data, frame),
+        "",
+        "✦ <b>PREMIUM AUDIO STATISTICS</b> ✦",
+        "",
+    ]
+    lines.extend(cards)
+
+    if status == "COMPLETED":
+        lines.extend(["", "🎉 <b>AUDIO DOWNLOAD SUCCESSFULLY COMPLETED!</b>"])
+    elif status in ("FAILED", "ERROR"):
+        lines.extend(["", "⚠️ <b>AUDIO DOWNLOAD FAILED</b>"])
+    elif status in ("CANCELLED", "CANCEL_REQUESTED"):
+        lines.extend(["", "⛔ <b>AUDIO DOWNLOAD CANCELLED</b>"])
+
+    lines.extend(["", "━━━━━━━━━━━━━━━━━━━━", "💎 <b>POWERED BY SI TEAM</b> 💎"])
+    return "\n".join(lines)
+
+
+==================================================
+FILE: services/downloader/audio_progress_service.py
+==================================================
+"""Independent Telegram progress service for SI Audio Downloader."""
+
+import asyncio
+from services.downloader.audio_progress_display import render_audio_progress_message
+
+
+class TelegramAudioProgressService:
+    def __init__(self, min_interval=1.8):
+        self.min_interval = max(0.0, float(min_interval))
+        self._jobs = {}
+
+    def attach(self, job_id, bot, chat_id, message_id):
+        job_id = int(job_id)
+        self._jobs[job_id] = {
+            "bot": bot,
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "last_update": 0.0,
+            "frame": 0,
+            "lock": asyncio.Lock(),
+        }
+
+    def detach(self, job_id):
+        return self._jobs.pop(int(job_id), None) is not None
+
+    async def handle_progress(self, data):
+        if not isinstance(data, dict):
+            return False
+
+        try:
+            job_id = int(data["job_id"])
+        except (KeyError, TypeError, ValueError):
+            return False
+
+        entry = self._jobs.get(job_id)
+        if entry is None:
+            return False
+
+        status = str(data.get("status") or "running").lower()
+        terminal = status in (
+            "completed", "failed", "error", "cancelled", "cancel_requested"
+        )
+
+        async with entry["lock"]:
+            if self._jobs.get(job_id) is not entry:
+                return False
+
+            loop = asyncio.get_running_loop()
+            now = loop.time()
+
+            if not terminal and now - entry["last_update"] < self.min_interval:
+                return False
+
+            entry["frame"] = (entry["frame"] + 1) % 20
+            text = render_audio_progress_message(data, entry["frame"])
+
+            try:
+                await entry["bot"].edit_message_text(
+                    chat_id=entry["chat_id"],
+                    message_id=entry["message_id"],
+                    text=text,
+                    parse_mode="HTML",
+                )
+                entry["last_update"] = now
+                return True
+            except Exception:
+                # Telegram may reject unchanged or expired progress messages.
+                return False
+
+
+==================================================
+FILE: services/downloader/audio_worker_service.py
+==================================================
+"""Dedicated worker pool for SI audio download jobs."""
+
+import asyncio
+import inspect
+
+from config.settings import get_settings
+from services.downloader.audio_job_manager import (
+    initialize_audio_database,
+    claim_next_audio_job,
+    fail_audio_job,
+)
+
+
+class AudioDownloadWorkerPool:
+    def __init__(
+        self,
+        concurrency=2,
+        db_path=None,
+        processor=None,
+        progress_callback=None,
+    ):
+        if not isinstance(concurrency, int) or concurrency < 1:
+            raise ValueError("Concurrency must be a positive integer")
+
+        if progress_callback is not None and not callable(progress_callback):
+            raise TypeError("progress_callback must be callable")
+
+        settings = get_settings()
+        self.db_path = str(db_path or settings.database_path)
+        self.concurrency = concurrency
+        self.processor = processor or self._default_processor
+        self.progress_callback = progress_callback
+        self._tasks = []
+        self._wake = asyncio.Event()
+        self._stopping = False
+        self._started = False
+
+    async def _default_processor(
+        self,
+        job_id,
+        db_path=None,
+        already_claimed=False,
+        progress_callback=None,
+    ):
+        from services.downloader.audio_engine import run_audio_download
+
+        return await run_audio_download(
+            job_id,
+            db_path=db_path,
+            already_claimed=already_claimed,
+            progress_callback=progress_callback,
+        )
+
+    async def start(self):
+        if self._started:
+            return
+
+        await initialize_audio_database(self.db_path)
+        self._stopping = False
+        self._started = True
+
+        self._tasks = [
+            asyncio.create_task(
+                self._worker_loop(index + 1),
+                name=f"SI-AUDIO-WORKER-{index + 1}",
+            )
+            for index in range(self.concurrency)
+        ]
+        self._wake.set()
+
+    def notify_new_job(self):
+        self._wake.set()
+
+    def _accepts_callback(self):
+        try:
+            parameters = inspect.signature(self.processor).parameters
+        except (TypeError, ValueError):
+            return False
+
+        return (
+            "progress_callback" in parameters
+            or any(
+                item.kind == inspect.Parameter.VAR_KEYWORD
+                for item in parameters.values()
+            )
+        )
+
+    async def _worker_loop(self, worker_number):
+        while not self._stopping:
+            job = None
+
+            try:
+                job = await claim_next_audio_job(self.db_path)
+
+                if job is None:
+                    self._wake.clear()
+
+                    try:
+                        await asyncio.wait_for(
+                            self._wake.wait(),
+                            timeout=1.0,
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+
+                    continue
+
+                kwargs = {
+                    "db_path": self.db_path,
+                    "already_claimed": True,
+                }
+
+                if self._accepts_callback():
+                    kwargs["progress_callback"] = self.progress_callback
+
+                result = self.processor(job["id"], **kwargs)
+
+                if inspect.isawaitable(result):
+                    await result
+
+            except asyncio.CancelledError:
+                raise
+
+            except Exception as exc:
+                if job:
+                    try:
+                        await fail_audio_job(
+                            job["id"],
+                            str(exc),
+                            self.db_path,
+                        )
+                    except Exception:
+                        pass
+
+    async def stop(self):
+        if not self._started:
+            return

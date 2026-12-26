@@ -1,0 +1,457 @@
+        self.db_path = str(db_path or settings.database_path)
+        self.concurrency = concurrency
+        self.processor = processor or self._default_processor
+        self.progress_callback = progress_callback
+        self._tasks = []
+        self._wake = asyncio.Event()
+        self._stopping = False
+        self._started = False
+
+    async def _default_processor(
+        self, job_id, db_path=None, already_claimed=False,
+        progress_callback=None
+    ):
+        from services.downloader.download_engine import run_download
+
+        return await run_download(
+            job_id,
+            db_path=db_path,
+            already_claimed=already_claimed,
+            progress_callback=progress_callback,
+        )
+
+    async def start(self):
+        if self._started:
+            return
+
+        await initialize_download_database(self.db_path)
+        self._stopping = False
+        self._started = True
+        self._tasks = [
+            asyncio.create_task(
+                self._worker_loop(index + 1),
+                name=f"SI-DOWNLOAD-WORKER-{index + 1}"
+            )
+            for index in range(self.concurrency)
+        ]
+        self._wake.set()
+
+    def notify_new_job(self):
+        self._wake.set()
+
+    def _accepts_callback(self):
+        try:
+            parameters = inspect.signature(
+                self.processor
+            ).parameters
+        except (TypeError, ValueError):
+            return False
+
+        return (
+            "progress_callback" in parameters
+            or any(
+                item.kind == inspect.Parameter.VAR_KEYWORD
+                for item in parameters.values()
+            )
+        )
+
+    async def _worker_loop(self, worker_number):
+        while not self._stopping:
+            job = None
+            try:
+                job = await claim_next_job(self.db_path)
+
+                if job is None:
+                    self._wake.clear()
+                    try:
+                        await asyncio.wait_for(
+                            self._wake.wait(), timeout=1.0
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+
+                kwargs = {
+                    "db_path": self.db_path,
+                    "already_claimed": True,
+                }
+
+                if self._accepts_callback():
+                    kwargs["progress_callback"] = self.progress_callback
+
+                result = self.processor(job["id"], **kwargs)
+
+                if inspect.isawaitable(result):
+                    await result
+
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if job:
+                    try:
+                        await fail_download_job(
+                            job["id"], str(exc), self.db_path
+                        )
+                    except Exception:
+                        pass
+
+    async def stop(self):
+        if not self._started:
+            return
+
+        self._stopping = True
+        self._wake.set()
+
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+
+        self._tasks.clear()
+        self._started = False
+
+    @property
+    def running(self):
+        return self._started and any(
+            not task.done() for task in self._tasks
+        )
+
+
+==================================================
+FILE: services/logging_service.py
+==================================================
+import logging
+from pathlib import Path
+from logging.handlers import RotatingFileHandler
+
+ROOT = Path(__file__).resolve().parent.parent
+LOG_DIR = ROOT / "logs"
+
+def get_logger(name="SI_VIDEO_DOWNLOADER"):
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+    logger = logging.getLogger(name)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
+    if logger.handlers:
+        return logger
+
+    formatter = logging.Formatter(
+        "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
+    )
+
+    file_handler = RotatingFileHandler(
+        LOG_DIR / "bot.log",
+        maxBytes=2 * 1024 * 1024,
+        backupCount=5,
+        encoding="utf-8"
+    )
+    file_handler.setFormatter(formatter)
+    file_handler.setLevel(logging.INFO)
+
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(formatter)
+    console_handler.setLevel(logging.INFO)
+
+    logger.addHandler(file_handler)
+    logger.addHandler(console_handler)
+
+    return logger
+
+
+==================================================
+FILE: services/settings_service.py
+==================================================
+
+import aiosqlite
+from pathlib import Path
+
+DB_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "database"
+    / "si_video_downloader.db"
+)
+
+DEFAULT_SETTINGS = {
+    "video_quality": "best",
+    "video_delivery": "video",
+    "audio_format": "mp3",
+    "audio_delivery": "audio",
+    "confirm_download": "on",
+    "show_media_info": "on",
+    "save_history": "on",
+    "delivery_notifications": "on",
+    "show_menu_emojis": "on",
+}
+
+ALLOWED_VALUES = {
+    "video_quality": {"best", "high", "medium", "low"},
+    "video_delivery": {"video", "document"},
+    "audio_format": {"mp3", "m4a", "opus", "wav", "flac"},
+    "audio_delivery": {"audio", "document"},
+    "confirm_download": {"on", "off"},
+    "show_media_info": {"on", "off"},
+    "save_history": {"on", "off"},
+    "delivery_notifications": {"on", "off"},
+    "show_menu_emojis": {"on", "off"},
+}
+
+
+async def initialize_settings_database(db_path=None):
+    path = str(db_path or DB_PATH)
+    async with aiosqlite.connect(path) as db:
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS user_settings (
+                user_id INTEGER NOT NULL,
+                setting_key TEXT NOT NULL,
+                setting_value TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (user_id, setting_key)
+            )
+        """)
+        await db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_user_settings_user
+            ON user_settings(user_id)
+        """)
+        await db.commit()
+
+
+async def get_user_settings(user_id, db_path=None):
+    result = dict(DEFAULT_SETTINGS)
+    path = str(db_path or DB_PATH)
+
+    async with aiosqlite.connect(path) as db:
+        async with db.execute(
+            "SELECT setting_key, setting_value FROM user_settings WHERE user_id = ?",
+            (int(user_id),)
+        ) as cursor:
+            rows = await cursor.fetchall()
+
+    for key, value in rows:
+        if key in ALLOWED_VALUES and value in ALLOWED_VALUES[key]:
+            result[key] = value
+
+    return result
+
+
+async def set_user_setting(user_id, setting_key, setting_value, db_path=None):
+    if setting_key not in ALLOWED_VALUES:
+        raise ValueError("Unsupported setting key")
+
+    value = str(setting_value)
+    if value not in ALLOWED_VALUES[setting_key]:
+        raise ValueError("Unsupported setting value")
+
+    path = str(db_path or DB_PATH)
+    async with aiosqlite.connect(path) as db:
+        await db.execute("""
+            INSERT INTO user_settings
+                (user_id, setting_key, setting_value, updated_at)
+            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(user_id, setting_key) DO UPDATE SET
+                setting_value = excluded.setting_value,
+                updated_at = CURRENT_TIMESTAMP
+        """, (int(user_id), setting_key, value))
+        await db.commit()
+
+    return True
+
+
+async def reset_user_settings(user_id, db_path=None):
+    path = str(db_path or DB_PATH)
+    async with aiosqlite.connect(path) as db:
+        cursor = await db.execute(
+            "DELETE FROM user_settings WHERE user_id = ?",
+            (int(user_id),)
+        )
+        deleted = cursor.rowcount
+        await db.commit()
+
+    return deleted
+
+
+==================================================
+FILE: services/user_service.py
+==================================================
+import aiosqlite
+from pathlib import Path
+
+DB_PATH = Path(__file__).resolve().parents[1] / "database" / "si_video_downloader.db"
+
+async def register_user(user_id, username=None, first_name=None):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT INTO users
+                (user_id, username, first_name, language, is_active, created_at)
+            VALUES (?, ?, ?, 'bn', 1, CURRENT_TIMESTAMP)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = excluded.username,
+                first_name = excluded.first_name,
+                is_active = 1
+            """,
+            (user_id, username, first_name)
+        )
+        await db.commit()
+
+async def set_user_language(user_id, language):
+    if language not in ("bn", "en"):
+        raise ValueError("Unsupported language")
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE users SET language = ? WHERE user_id = ?",
+            (language, user_id)
+        )
+        await db.commit()
+
+async def get_user_language(user_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT language FROM users WHERE user_id = ?",
+            (user_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+
+    return row[0] if row else "bn"
+
+
+==================================================
+FILE: services/verification/channel_service.py
+==================================================
+import re
+import aiosqlite
+from pathlib import Path
+from config.settings import get_settings
+
+DB_PATH = Path(__file__).resolve().parents[2] / "database" / "si_video_downloader.db"
+
+DEFAULT_CHANNELS = [
+    ("SI TEAM OFFICIAL", "https://t.me/Symom_Si_Team", "@Symom_Si_Team"),
+    ("CAPTION BOX", "https://t.me/Caotion_Box9", "@Caotion_Box9"),
+    ("SI PROFILE PIC", "https://t.me/si_profile_pic", "@si_profile_pic"),
+    ("SI CYBER TEAM", "https://t.me/Si_Cyber_Team", "@Si_Cyber_Team"),
+]
+
+def is_owner(user_id):
+    return user_id == get_settings().owner_id
+
+async def initialize_channels():
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("PRAGMA table_info(required_channels)") as cur:
+            columns = {r[1] for r in await cur.fetchall()}
+        expected = {"id", "channel_name", "channel_link", "channel_id", "is_active"}
+        if not expected.issubset(columns):
+            raise RuntimeError("required_channels database schema mismatch")
+
+        # Retire the old SI MUSIC GROUP record.
+        await db.execute(
+            "UPDATE required_channels SET is_active=0 WHERE lower(channel_name)=?",
+            ("si music group",)
+        )
+
+        for name, link, chat_id in DEFAULT_CHANNELS:
+            async with db.execute(
+                "SELECT id FROM required_channels WHERE channel_link=?",
+                (link,)
+            ) as cur:
+                row = await cur.fetchone()
+
+            if row:
+                await db.execute(
+                    """UPDATE required_channels
+                       SET channel_name=?, channel_id=?, is_active=1
+                       WHERE id=?""",
+                    (name, chat_id, row[0])
+                )
+            else:
+                await db.execute(
+                    """INSERT INTO required_channels
+                       (channel_name, channel_link, channel_id, is_active, created_at)
+                       VALUES (?, ?, ?, 1, CURRENT_TIMESTAMP)""",
+                    (name, link, chat_id)
+                )
+        await db.commit()
+
+async def list_active_channels():
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            """SELECT id, channel_name, channel_link, channel_id
+               FROM required_channels
+               WHERE is_active=1 ORDER BY id"""
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+async def add_required_channel(name, link):
+    name, link = name.strip(), link.strip()
+    match = re.fullmatch(r"https?://t\.me/([A-Za-z0-9_]{5,})/?", link)
+    if not name or not match:
+        raise ValueError("Public channel link required: https://t.me/channelname")
+
+    chat_id = "@" + match.group(1)
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT id FROM required_channels WHERE channel_link=? OR channel_id=?",
+            (link, chat_id)
+        ) as cur:
+            row = await cur.fetchone()
+
+        if row:
+            await db.execute(
+                """UPDATE required_channels
+                   SET channel_name=?, channel_link=?, channel_id=?, is_active=1
+                   WHERE id=?""",
+                (name, link, chat_id, row[0])
+            )
+            result = row[0]
+        else:
+            cur = await db.execute(
+                """INSERT INTO required_channels
+                   (channel_name, channel_link, channel_id, is_active, created_at)
+                   VALUES (?, ?, ?, 1, CURRENT_TIMESTAMP)""",
+                (name, link, chat_id)
+            )
+            result = cur.lastrowid
+        await db.commit()
+    return result
+
+async def remove_required_channel(row_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "UPDATE required_channels SET is_active=0 WHERE id=? AND is_active=1",
+            (row_id,)
+        )
+        await db.commit()
+        return cur.rowcount > 0
+
+async def check_user_membership(bot, user_id):
+    # Owner never enters the verification process.
+    if is_owner(user_id):
+        return {"ok": True, "missing": [], "errors": []}
+
+    channels = await list_active_channels()
+    missing, errors = [], []
+
+    for channel in channels:
+        try:
+            member = await bot.get_chat_member(
+                chat_id=channel["channel_id"],
+                user_id=user_id
+            )
+            status = getattr(member, "status", "")
+            joined = status in ("creator", "administrator", "member")
+
+            if status == "restricted":
+                joined = bool(getattr(member, "is_member", False))
+
+            if not joined:
+                missing.append(channel)
+
+        except Exception as exc:
+            errors.append({"channel": channel, "error": str(exc)})
+
+    return {
+        "ok": bool(channels) and not missing and not errors,
+        "missing": missing,
+        "errors": errors
+    }

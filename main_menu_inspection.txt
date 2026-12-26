@@ -1,0 +1,527 @@
+============================================================
+SI VIDEO DOWNLOADER - MAIN MENU INSPECTION
+============================================================
+Project: /data/data/com.termux/files/home/SI_VIDEO_DOWNLOADER
+Python files found: 41
+Relevant files found: 5
+
+PROJECT STRUCTURE
+------------------------------------------------------------
+handlers/__init__.py
+handlers/audio_download.py
+handlers/download.py
+handlers/help.py
+handlers/language.py
+handlers/main_menu.py
+handlers/settings.py
+handlers/start.py
+handlers/verification.py
+keyboards/language.py
+keyboards/main_menu.py
+keyboards/settings.py
+keyboards/verification.py
+core/__init__.py
+core/runtime.py
+services/__init__.py
+services/downloader/__init__.py
+services/downloader/audio_delivery_service.py
+services/downloader/audio_engine.py
+services/downloader/audio_format_selector.py
+services/downloader/audio_job_manager.py
+services/downloader/audio_media_info.py
+services/downloader/audio_progress_display.py
+services/downloader/audio_progress_service.py
+services/downloader/audio_worker_service.py
+services/downloader/delivery_service.py
+services/downloader/download_engine.py
+services/downloader/download_manager.py
+services/downloader/format_selector.py
+services/downloader/link_validator.py
+services/downloader/media_info.py
+services/downloader/platform_detector.py
+services/downloader/progress_display.py
+services/downloader/progress_service.py
+services/downloader/queue_manager.py
+services/downloader/worker_service.py
+services/i18n.py
+services/logging_service.py
+services/settings_service.py
+services/user_service.py
+services/verification/channel_service.py
+
+SOURCE CODE
+============================================================
+
+### FILE: handlers/main_menu.py
+------------------------------------------------------------
+from aiogram import Router, F
+from aiogram.filters import Command
+from aiogram.types import Message, CallbackQuery
+
+from services.verification.channel_service import (
+    check_user_membership,
+    is_owner
+)
+from keyboards.main_menu import (
+    main_menu_keyboard,
+    main_menu_message,
+    section_keyboard
+)
+from keyboards.verification import (
+    verification_keyboard,
+    premium_verification_message
+)
+from keyboards.language import language_keyboard, language_menu_text
+
+router = Router(name="main_menu")
+
+
+SECTIONS = {
+    "video": (
+        "🎬 <b>SI VIDEO DOWNLOAD CENTER</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+        "💠 Select one of the 15 supported platform systems.\n\n"
+        "🔎 Smart Link Validation\n"
+        "🎞 Available Quality Detection\n"
+        "⚡ Live RGB Download Progress\n"
+        "📦 Automatic Telegram File Delivery\n\n"
+        "👇 <b>SELECT A PLATFORM TO CONTINUE</b>\n\n"
+        "<i>Powered by SI TEAM</i>"
+    ),
+    "audio": (
+        "🎵 <b>AUDIO DOWNLOAD</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+        "💠 Audio Download section is ready.\n"
+        "The audio download engine will be developed "
+        "in its dedicated phase.\n\n"
+        "<i>SI TEAM — Smart Media Experience</i>"
+    ),
+    "settings": (
+        "⚙️ <b>SETTINGS</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+        "Your personal bot settings section is ready.\n"
+        "Settings features will be added in a future phase."
+    ),
+    "language": (
+        "🌐 <b>LANGUAGE</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+        "Choose your preferred bot language.\n"
+        "The complete language selection system will be "
+        "developed in a future phase."
+    ),
+    "help": (
+        "📖 <b>HELP & SUPPORT</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+        "Welcome to SI VIDEO DOWNLOADER Support.\n"
+        "The complete help and support system will be "
+        "developed in a future phase."
+    ),
+    "about": (
+        "💎 <b>ABOUT SI TEAM</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+        "SI VIDEO DOWNLOADER is powered by SI TEAM.\n"
+        "Official project information and developer details "
+        "will be added in a future phase.\n\n"
+        "⚡ <b>POWERED BY SI TEAM</b>"
+    ),
+}
+
+
+async def send_main_menu(message: Message):
+    await message.answer(
+        main_menu_message(),
+        reply_markup=main_menu_keyboard(),
+        parse_mode="HTML"
+    )
+
+
+async def check_menu_access(user_id: int, bot, callback=None):
+    if is_owner(user_id):
+        return True
+
+    result = await check_user_membership(bot, user_id)
+
+    if result["ok"]:
+        return True
+
+    channels = list(result["missing"])
+    known = {c["id"] for c in channels}
+
+    for item in result["errors"]:
+        channel = item["channel"]
+        if channel["id"] not in known:
+            channels.append(channel)
+
+    if callback:
+        await callback.answer(
+            "🔐 Required Channel Membership is needed.",
+            show_alert=True
+        )
+        if callback.message:
+            text = premium_verification_message()
+            if result["errors"]:
+                text += (
+                    "\n\n⚠️ <b>Some channels could not be checked.</b>\n"
+                    "Please check the bot's channel admin access."
+                )
+            await callback.message.answer(
+                text,
+                reply_markup=verification_keyboard(channels),
+                parse_mode="HTML"
+            )
+
+    return False
+
+
+@router.message(Command("menu"))
+async def menu_command(message: Message, bot):
+    if not message.from_user:
+        return
+
+    if await check_menu_access(message.from_user.id, bot):
+        await send_main_menu(message)
+
+
+@router.callback_query(F.data.startswith("menu:"))
+async def menu_navigation(callback: CallbackQuery, bot):
+    if not callback.from_user:
+        await callback.answer()
+        return
+
+    if not await check_menu_access(
+        callback.from_user.id, bot, callback
+    ):
+        return
+
+    action = callback.data.partition(":")[2]
+
+    if action == "language":
+        await callback.answer()
+        if callback.message:
+            await callback.message.answer(
+                language_menu_text(),
+                reply_markup=language_keyboard()
+            )
+        return
+
+    if action == "home":
+        await callback.answer("🏠 Main Menu")
+        if callback.message:
+            await send_main_menu(callback.message)
+        return
+
+    if action not in SECTIONS:
+        await callback.answer(
+            "⚠️ Invalid menu selection.",
+            show_alert=True
+        )
+        return
+
+    await callback.answer()
+
+    if callback.message:
+        await callback.message.answer(
+            SECTIONS[action],
+            reply_markup=section_keyboard(),
+            parse_mode="HTML"
+        )
+
+
+### FILE: keyboards/language.py
+------------------------------------------------------------
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from services.i18n import LANGUAGES
+
+def language_keyboard():
+    codes = list(LANGUAGES)
+    rows = []
+    for index in range(0, len(codes), 2):
+        rows.append([
+            InlineKeyboardButton(
+                text=LANGUAGES[code],
+                callback_data=f"silang:{code}"
+            )
+            for code in codes[index:index + 2]
+        ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+def language_menu_text():
+    return "🌐 ভাষা নির্বাচন করুন\n\nআপনার পছন্দের ভাষা নির্বাচন করুন:"
+
+
+### FILE: keyboards/main_menu.py
+------------------------------------------------------------
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+
+
+def main_menu_keyboard():
+    buttons = [
+        ("🎬 ║ 💠 𝙑𝙄𝘿𝙀𝙊 𝘿𝙊𝙒𝙉𝙇𝙊𝘼𝘿 ║", "menu:video"),
+        ("🎵 ║ 💜 𝘼𝙐𝘿𝙄𝙊 𝘿𝙊𝙒𝙉𝙇𝙊𝘼𝘿 ║", "menu:audio"),
+        ("⚙️ ║ 💎 𝙎𝙀𝙏𝙏𝙄𝙉𝙂𝙎 ║", "menu:settings"),
+        ("🌐 ║ 🌟 𝙇𝘼𝙉𝙂𝙐𝘼𝙂𝙀 ║", "menu:language"),
+        ("📖 ║ 🛟 𝙃𝙀𝙇𝙋 & 𝙎𝙐𝙋𝙋𝙊𝙍𝙏 ║", "menu:help"),
+        ("💎 ║ 👑 𝘼𝘽𝙊𝙐𝙏 𝙎𝙄 𝙏𝙀𝘼𝙈 ║", "menu:about"),
+    ]
+
+    rows = [
+        [InlineKeyboardButton(text=text, callback_data=callback)]
+        for text, callback in buttons
+    ]
+
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def main_menu_message():
+    return (
+        "💎 👑 <b>SI TEAM</b> 👑 💎\n"
+        "⚡ <b>SI VIDEO DOWNLOADER</b> ⚡\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+        "🌟 <b>MAIN MENU</b>\n"
+        "<i>Your Smart Media Experience Starts Here.</i>\n\n"
+        "👇 <b>SELECT A SYSTEM TO CONTINUE</b>\n\n"
+        "🎬 Video Download  •  🎵 Audio Download\n"
+        "⚙️ Personal Settings  •  🌐 Language\n"
+        "📖 Help & Support  •  💎 SI Team Information\n\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "💠 <b>POWERED BY SI TEAM</b> 💠"
+    )
+
+
+def section_keyboard():
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🏠 ║ 💠 𝘽𝘼𝘾𝙆 𝙏𝙊 𝙈𝘼𝙄𝙉 𝙈𝙀𝙉𝙐 ║",
+                    callback_data="menu:home"
+                )
+            ]
+        ]
+    )
+
+
+### FILE: keyboards/settings.py
+------------------------------------------------------------
+
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+
+
+CATEGORIES = {
+    "video": "🎬 Video Preferences",
+    "audio": "🎵 Audio Preferences",
+    "download": "📥 Download Preferences",
+    "delivery": "📤 Delivery Preferences",
+    "interface": "🎨 Interface Preferences",
+    "privacy": "🔐 Privacy & Data",
+}
+
+
+def _button(text, callback):
+    return InlineKeyboardButton(text=text, callback_data=callback)
+
+
+def settings_home_keyboard():
+    rows = [
+        [_button("🎬 VIDEO SETTINGS", "siset:category:video")],
+        [_button("🎵 AUDIO SETTINGS", "siset:category:audio")],
+        [_button("📥 DOWNLOAD SETTINGS", "siset:category:download")],
+        [_button("📤 DELIVERY SETTINGS", "siset:category:delivery")],
+        [_button("🎨 INTERFACE SETTINGS", "siset:category:interface")],
+        [_button("🔐 PRIVACY & DATA", "siset:category:privacy")],
+        [_button("🏠 MAIN MENU", "menu:home")],
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def settings_category_keyboard(category):
+    if category not in CATEGORIES:
+        raise ValueError("Unknown settings category")
+
+    rows = [
+        [_button("⚙️ OPEN OPTIONS", f"siset:options:{category}")],
+        [_button("🔙 SETTINGS HOME", "siset:home")],
+        [_button("🏠 MAIN MENU", "menu:home")],
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def setting_options_keyboard(category, current):
+    definitions = {
+        "video": [
+            ("video_quality", [
+                ("Best", "best"), ("High", "high"),
+                ("Medium", "medium"), ("Low", "low")
+            ]),
+            ("video_delivery", [
+                ("Video", "video"), ("Document", "document")
+            ]),
+        ],
+        "audio": [
+            ("audio_format", [
+                ("MP3", "mp3"), ("M4A", "m4a"),
+                ("OPUS", "opus"), ("WAV", "wav"),
+                ("FLAC", "flac")
+            ]),
+        ],
+        "download": [
+            ("confirm_download", [("ON", "on"), ("OFF", "off")]),
+            ("show_media_info", [("ON", "on"), ("OFF", "off")]),
+            ("save_history", [("ON", "on"), ("OFF", "off")]),
+        ],
+        "delivery": [
+            ("video_delivery", [
+                ("Video", "video"), ("Document", "document")
+            ]),
+            ("audio_delivery", [
+                ("Audio", "audio"), ("Document", "document")
+            ]),
+            ("delivery_notifications", [
+                ("ON", "on"), ("OFF", "off")
+            ]),
+        ],
+        "interface": [
+            ("show_menu_emojis", [("ON", "on"), ("OFF", "off")]),
+        ],
+        "privacy": [],
+    }
+
+    if category not in definitions:
+        raise ValueError("Unknown settings category")
+
+    rows = []
+    for key, choices in definitions[category]:
+        rows.append([_button(
+            f"✦ {key.replace('_', ' ').title()}",
+            f"siset:info:{key}"
+        )])
+        choice_row = []
+        for label, value in choices:
+            marker = "✓ " if current.get(key) == value else ""
+            choice_row.append(_button(
+                marker + label,
+                f"siset:set:{key}:{value}"
+            ))
+        rows.append(choice_row)
+
+    if category == "privacy":
+        rows.append([_button("🧹 RESET MY SETTINGS", "siset:reset:confirm")])
+
+    rows.extend([
+        [_button("🔙 SETTINGS HOME", "siset:home")],
+        [_button("🏠 MAIN MENU", "menu:home")],
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def reset_confirmation_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            _button("✅ CONFIRM RESET", "siset:reset:yes"),
+            _button("❌ CANCEL", "siset:reset:no"),
+        ],
+        [_button("🔙 SETTINGS HOME", "siset:home")],
+    ])
+
+
+### FILE: keyboards/verification.py
+------------------------------------------------------------
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+
+def verification_keyboard(channels):
+    rows = []
+
+    styles = {
+        "SI TEAM OFFICIAL":
+            "🌐 ║ 💠 𝙎𝙄 𝙏𝙀𝘼𝙈 𝙊𝙁𝙁𝙄𝘾𝙄𝘼𝙇 ║",
+        "CAPTION BOX":
+            "📝 ║ 💜 𝘾𝘼𝙋𝙏𝙄𝙊𝙉 𝘽𝙊𝙓 ║",
+        "SI PROFILE PIC":
+            "🖼️ ║ 💎 𝙎𝙄 𝙋𝙍𝙊𝙁𝙄𝙇𝙀 𝙋𝙄𝘾 ║",
+        "SI CYBER TEAM":
+            "🛡️ ║ ⚡ 𝙎𝙄 𝘾𝙔𝘽𝙀𝙍 𝙏𝙀𝘼𝙈 ║",
+    }
+
+    for channel in channels:
+        name = channel["channel_name"]
+        button_text = styles.get(
+            name,
+            f"🌈 ║ 💠 {name} ║"
+        )
+
+        rows.append([
+            InlineKeyboardButton(
+                text=button_text,
+                url=channel["channel_link"]
+            )
+        ])
+
+    rows.append([
+        InlineKeyboardButton(
+            text="💠 ║ ⚡ 𝙑𝙀𝙍𝙄𝙁𝙔 𝙈𝙀𝙈𝘽𝙀𝙍𝙎𝙃𝙄𝙋 ║ 💠",
+            callback_data="verify_channels"
+        )
+    ])
+
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+def premium_welcome():
+    return (
+        "<b>🚀 SI VIDEO DOWNLOADER</b>\n"
+        "<b>━━━━━━━━━━━━━━━━━━</b>\n"
+        "<b>🌟 WELCOME TO SI TEAM!</b>\n\n"
+        "স্বাগতম! তোমাকে SI VIDEO DOWNLOADER-এ "
+        "পেয়ে আমরা আনন্দিত। ❤️\n\n"
+        "<i>Your Smart Media Download Experience Starts Here!</i>\n\n"
+        "🎬 <b>Smart Media Experience</b>\n"
+        "⚡ <b>Fast &amp; Easy Access</b>\n"
+        "🔐 <b>Secure Membership System</b>\n\n"
+        "<b>━━━━━━━━━━━━━━━━━━</b>\n"
+        "💎 <b>POWERED BY SI TEAM</b>"
+    )
+
+
+def premium_verification_message():
+    return (
+        "🔐 <b>CHANNEL MEMBERSHIP VERIFICATION</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        "প্রিয় ব্যবহারকারী, বটের সব সুবিধা ব্যবহার করতে "
+        "নিচের Required Channel-গুলোতে সদস্য হতে হবে। ❤️\n\n"
+        "📌 আগে থেকেই কোনো চ্যানেলে Join থাকলে আবার "
+        "Join করার প্রয়োজন নেই।\n\n"
+        "<i>Join all remaining channels and verify your membership.</i>\n\n"
+        "👇 <b>JOIN THE CHANNELS BELOW</b>"
+    )
+
+
+def premium_success_message():
+    return (
+        "💎 👑 <b>SI TEAM</b> 👑 💎\n"
+        "⚡ <b>SI VIDEO DOWNLOADER</b> ⚡\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "🎉🥳 <b>VERIFICATION SUCCESSFUL</b> 🥳🎉\n"
+        "✅ <b>VERIFIED SUCCESSFULLY</b>\n\n"
+        "🌟 <b>🎊 CONGRATULATIONS! 🎊</b>\n\n"
+        "❤️ অভিনন্দন! তোমার সকল Required Channel Membership "
+        "সফলভাবে যাচাই করা হয়েছে।\n\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "🟢 <b>MEMBERSHIP STATUS:</b> ✅ VERIFIED\n"
+        "🔓 <b>ACCESS STATUS:</b> 🚀 GRANTED\n"
+        "🛡️ <b>SECURITY CHECK:</b> 💯 PASSED\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+        "🚀 <b>WELCOME ABOARD!</b> 🚀\n\n"
+        "🎯 এখন তুমি ব্যবহার করতে পারবে SI VIDEO DOWNLOADER-এর "
+        "Smart Download Experience!\n\n"
+        "📥 <b>SMART VIDEO DOWNLOAD</b>\n"
+        "🎵 <b>AUDIO DOWNLOAD</b>\n"
+        "🎬 <b>MULTI-PLATFORM SUPPORT</b>\n"
+        "⚡ <b>FAST &amp; SMART PROCESSING</b>\n"
+        "💎 <b>PREMIUM DOWNLOAD EXPERIENCE</b>\n\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "💠 <b>SI TEAM</b> 💠\n"
+        "⚡ <b>POWERED BY SI TEAM</b> ⚡\n"
+        "❤️ <i>THANK YOU FOR JOINING US</i> ❤️\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "🎉 <b>ENJOY YOUR DOWNLOADS!</b> 🎉"
+    )
+

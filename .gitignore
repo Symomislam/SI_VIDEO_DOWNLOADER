@@ -1,0 +1,14 @@
+.env
+__pycache__/
+*.py[cod]
+.venv/
+logs/*
+!logs/.gitkeep
+
+# SI VIDEO DOWNLOADER private data
+*.db
+*.db-shm
+*.db-wal
+storage/
+logs/
+backups/

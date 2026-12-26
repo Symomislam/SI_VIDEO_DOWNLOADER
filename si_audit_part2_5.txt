@@ -1,0 +1,460 @@
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "socket_timeout": 25,
+        "extract_flat": False,
+        "ignoreerrors": False,
+    }
+
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as exc:
+        raise MediaInfoError(f"Could not read media information: {exc}") from exc
+
+    if not isinstance(info, dict):
+        raise MediaInfoError("The source did not return valid media information.")
+
+    if info.get("_type") in ("playlist", "multi_video"):
+        raise MediaInfoError("Playlist links are not supported in this stage.")
+
+    formats = []
+    seen = set()
+
+    for item in info.get("formats") or []:
+        if not isinstance(item, dict):
+            continue
+
+        height = item.get("height")
+        ext = item.get("ext")
+        has_video = item.get("vcodec") not in (None, "none")
+        has_audio = item.get("acodec") not in (None, "none")
+
+        if not has_video:
+            continue
+
+        format_id = str(item.get("format_id") or "").strip()
+        key = (
+            format_id, height, ext, has_audio
+        ) if format_id else (height, ext, has_audio)
+
+        if key in seen:
+            continue
+        seen.add(key)
+
+        formats.append({
+            "format_id": str(item.get("format_id") or ""),
+            "height": height,
+            "ext": str(ext or ""),
+            "has_audio": has_audio,
+            "filesize": item.get("filesize") or item.get("filesize_approx"),
+        })
+
+    return {
+        "title": str(info.get("title") or "Untitled")[:300],
+        "thumbnail": info.get("thumbnail"),
+        "duration": info.get("duration"),
+        "uploader": str(info.get("uploader") or "")[:150],
+        "webpage_url": info.get("webpage_url") or url,
+        "platform": detect_platform(url),
+        "formats": formats,
+        "filesize": info.get("filesize") or info.get("filesize_approx"),
+        "extractor": str(info.get("extractor_key") or ""),
+    }
+
+async def extract_media_info(url: str) -> dict[str, Any]:
+    safe_url = validate_video_url(url)
+    return await asyncio.to_thread(_extract, safe_url)
+
+
+==================================================
+FILE: services/downloader/platform_detector.py
+==================================================
+from urllib.parse import urlparse
+
+PLATFORMS = {
+    "youtube": ("youtube.com", "youtu.be", "youtube-nocookie.com"),
+    "facebook": ("facebook.com", "fb.watch"),
+    "instagram": ("instagram.com",),
+    "tiktok": ("tiktok.com",),
+    "telegram": ("t.me", "telegram.me"),
+    "x": ("x.com", "twitter.com"),
+    "snapchat": ("snapchat.com",),
+    "pinterest": ("pinterest.com", "pin.it"),
+    "vimeo": ("vimeo.com",),
+    "dailymotion": ("dailymotion.com", "dai.ly"),
+    "twitch": ("twitch.tv",),
+    "reddit": ("reddit.com", "redd.it"),
+    "threads": ("threads.net",),
+    "likee": ("likee.video", "like.video"),
+}
+
+DISPLAY_NAMES = {
+    "youtube": "YouTube",
+    "facebook": "Facebook",
+    "instagram": "Instagram",
+    "tiktok": "TikTok",
+    "telegram": "Telegram",
+    "x": "X / Twitter",
+    "snapchat": "Snapchat",
+    "pinterest": "Pinterest",
+    "vimeo": "Vimeo",
+    "dailymotion": "Dailymotion",
+    "twitch": "Twitch",
+    "reddit": "Reddit",
+    "threads": "Threads",
+    "likee": "Likee",
+    "other": "Other Supported Sites",
+}
+
+def detect_platform(url: str) -> dict:
+    """Identify a platform from a URL hostname."""
+    parsed = urlparse((url or "").strip())
+    host = (parsed.hostname or "").lower().rstrip(".")
+    host = host.removeprefix("www.")
+
+    for platform, domains in PLATFORMS.items():
+        if any(host == domain or host.endswith("." + domain)
+               for domain in domains):
+            return {
+                "key": platform,
+                "name": DISPLAY_NAMES[platform],
+                "host": host,
+                "supported": True,
+            }
+
+    return {
+        "key": "other",
+        "name": DISPLAY_NAMES["other"],
+        "host": host,
+        "supported": bool(host),
+    }
+
+
+==================================================
+FILE: services/downloader/progress_display.py
+==================================================
+"""SI VIDEO DOWNLOADER - RGB Quantum Premium Progress Display."""
+
+RGB_DOTS = (
+    "🔴", "🟠", "🟡", "🟢", "🔵",
+    "🟣", "🩷", "❤️", "💛", "💚",
+    "🩵", "💙", "💜", "🤍", "🧡",
+    "💗", "💖", "💎", "🌈", "✨",
+)
+DIM_DOT = "⚪"
+SEGMENT_COUNT = 20
+
+
+def _number(value):
+    try:
+        number = float(value)
+        return number if number >= 0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def format_bytes(value):
+    number = _number(value)
+    if number is None:
+        return "Unknown"
+    units = ("B", "KB", "MB", "GB", "TB")
+    index = 0
+    while number >= 1024 and index < 4:
+        number /= 1024
+        index += 1
+    return f"{int(number)} {units[index]}" if index == 0 else f"{number:.2f} {units[index]}"
+
+
+def format_speed(value):
+    number = _number(value)
+    return "Calculating..." if number is None else format_bytes(number) + "/s"
+
+
+def format_eta(value):
+    number = _number(value)
+    if number is None:
+        return "Calculating..."
+    seconds = int(number)
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:02d}:{seconds:02d}"
+
+
+def calculate_progress(data):
+    downloaded = _number(data.get("downloaded_bytes")) or 0
+    total = _number(data.get("total_bytes"))
+
+    if str(data.get("status", "")).lower() == "completed":
+        return {
+            "known": True, "percentage": 100.0, "active_dots": 20,
+            "downloaded_bytes": int(downloaded),
+            "total_bytes": int(total) if total and total > 0 else None,
+        }
+
+    if total is None or total <= 0:
+        return {
+            "known": False, "percentage": None, "active_dots": 0,
+            "downloaded_bytes": int(downloaded), "total_bytes": None,
+        }
+
+    percentage = max(0.0, min(100.0, downloaded * 100 / total))
+    return {
+        "known": True,
+        "percentage": percentage,
+        "active_dots": min(20, int(percentage / 5)),
+        "downloaded_bytes": int(downloaded),
+        "total_bytes": int(total),
+    }
+
+
+def render_progress_dots(data, frame=0):
+    result = calculate_progress(data)
+    active = result["active_dots"]
+    frame = int(frame) % SEGMENT_COUNT
+    rows = []
+
+    for row in range(2):
+        items = []
+        for column in range(10):
+            position = row * 10 + column
+            if position < active:
+                color_index = (column + row * 5 + frame) % SEGMENT_COUNT
+                items.append(RGB_DOTS[color_index])
+            else:
+                items.append(DIM_DOT)
+        rows.append(" ".join(items))
+
+    return "\n".join(rows)
+
+
+def _stat_card(icon, heading, value, subtitle):
+    return (
+        "╭━━━━━━━━━━━━━━━━━━━━╮\n"
+        "┃ " + icon + " <b>" + heading + "</b>\n"
+        "┃ <b>" + value + "</b>\n"
+        "┃ <i>" + subtitle + "</i>\n"
+        "╰━━━━━━━━━━━━━━━━━━━━╯"
+    )
+
+
+def render_progress_message(data, frame=0):
+    result = calculate_progress(data)
+    status = str(data.get("status") or "running").upper()
+
+    percentage = (
+        f'{result["percentage"]:.1f}%'
+        if result["known"] else "Calculating..."
+    )
+    total = (
+        format_bytes(result["total_bytes"])
+        if result["total_bytes"] is not None else "Calculating..."
+    )
+    eta = "00:00" if status == "COMPLETED" else format_eta(data.get("eta"))
+
+    if status == "COMPLETED":
+        status_icon = "✅"
+    elif status in ("FAILED", "ERROR"):
+        status_icon = "❌"
+    elif status == "CANCELLED":
+        status_icon = "⛔"
+    else:
+        status_icon = "⚡"
+
+    cards = [
+        _stat_card("📥", "𝗗𝗢𝗪𝗡𝗟𝗢𝗔𝗗𝗘𝗗 𝗗𝗔𝗧𝗔",
+                   format_bytes(result["downloaded_bytes"]), "Received Data"),
+        _stat_card("⚡", "𝗧𝗥𝗔𝗡𝗦𝗙𝗘𝗥 𝗦𝗣𝗘𝗘𝗗",
+                   format_speed(data.get("speed")), "Live Transfer Rate"),
+        _stat_card("📦", "𝗧𝗢𝗧𝗔𝗟 𝗙𝗜𝗟𝗘 𝗦𝗜𝗭𝗘",
+                   total, "Complete File Size"),
+        _stat_card("⏳", "𝗧𝗜𝗠𝗘 𝗥𝗘𝗠𝗔𝗜𝗡𝗜𝗡𝗚",
+                   eta, "Estimated Remaining Time"),
+    ]
+
+    lines = [
+        "✦ <b>SI VIDEO DOWNLOADER</b> ✦",
+        "<b>⚡ SI RGB QUANTUM ENGINE ⚡</b>",
+        "",
+        status_icon + " <b>STATUS: " + status + "</b>",
+        "💠 <b>DOWNLOAD PROGRESS: " + percentage + "</b>",
+        "",
+        render_progress_dots(data, frame),
+        "",
+        "✦ <b>PREMIUM DOWNLOAD STATISTICS</b> ✦",
+        "",
+    ]
+    lines.extend(cards)
+
+    if status == "COMPLETED":
+        lines.extend(["", "🎉 <b>DOWNLOAD SUCCESSFULLY COMPLETED!</b>"])
+    elif status in ("FAILED", "ERROR"):
+        lines.extend(["", "⚠️ <b>DOWNLOAD FAILED</b>"])
+    elif status == "CANCELLED":
+        lines.extend(["", "⛔ <b>DOWNLOAD CANCELLED</b>"])
+
+    lines.extend(["", "━━━━━━━━━━━━━━━━━━━━", "💎 <b>POWERED BY SI TEAM</b> 💎"])
+    return "\n".join(lines)
+
+
+==================================================
+FILE: services/downloader/progress_service.py
+==================================================
+"""SI VIDEO DOWNLOADER - Telegram live RGB progress bridge."""
+
+import asyncio
+from services.downloader.progress_display import render_progress_message
+
+
+class TelegramProgressService:
+    def __init__(self, min_interval=1.8):
+        if min_interval < 0:
+            raise ValueError("min_interval cannot be negative")
+        self.min_interval = float(min_interval)
+        self._jobs = {}
+
+    def attach(self, job_id, bot, chat_id, message_id):
+        key = int(job_id)
+        if bot is None:
+            raise ValueError("A valid bot instance is required")
+        if chat_id is None or message_id is None:
+            raise ValueError("chat_id and message_id are required")
+
+        self._jobs[key] = {
+            "bot": bot,
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "last_data": {},
+            "last_text": None,
+            "last_status": None,
+            "last_edit_at": None,
+            "frame": 0,
+            "lock": asyncio.Lock(),
+        }
+
+    def detach(self, job_id):
+        return self._jobs.pop(int(job_id), None) is not None
+
+    def is_attached(self, job_id):
+        return int(job_id) in self._jobs
+
+    async def handle_progress(self, data):
+        if not isinstance(data, dict):
+            return False
+        try:
+            job_id = int(data["job_id"])
+        except (KeyError, TypeError, ValueError):
+            return False
+
+        entry = self._jobs.get(job_id)
+        if entry is None:
+            return False
+
+        async with entry["lock"]:
+            if self._jobs.get(job_id) is not entry:
+                return False
+
+            merged = dict(entry["last_data"])
+            merged.update(data)
+            merged["job_id"] = job_id
+            status = str(merged.get("status") or "running").lower()
+            merged["status"] = status
+
+            terminal = status in ("completed", "failed", "cancelled", "error")
+            loop = asyncio.get_running_loop()
+            now = loop.time()
+            status_changed = status != entry["last_status"]
+            previous = entry["last_edit_at"]
+
+            throttled = (
+                previous is not None
+                and now - previous < self.min_interval
+            )
+            if throttled and not status_changed and not terminal:
+                entry["last_data"] = merged
+                return False
+
+            frame = 0 if status == "completed" else (entry["frame"] + 1) % 20
+            text = render_progress_message(merged, frame=frame)
+
+            if text == entry["last_text"]:
+                entry["last_data"] = merged
+                return False
+
+            try:
+                await entry["bot"].edit_message_text(
+                    chat_id=entry["chat_id"],
+                    message_id=entry["message_id"],
+                    text=text,
+                    parse_mode="HTML",
+                )
+            except Exception:
+                entry["last_data"] = merged
+                return False
+
+            entry["last_data"] = merged
+            entry["last_text"] = text
+            entry["last_status"] = status
+            entry["last_edit_at"] = loop.time()
+            entry["frame"] = frame
+            return True
+
+
+==================================================
+FILE: services/downloader/queue_manager.py
+==================================================
+import asyncio
+
+class DownloadQueueLimiter:
+    def __init__(self, max_concurrent=2):
+        if not isinstance(max_concurrent, int) or max_concurrent < 1:
+            raise ValueError("max_concurrent must be a positive integer")
+        self.max_concurrent = max_concurrent
+        self._semaphore = asyncio.Semaphore(max_concurrent)
+
+    async def acquire(self):
+        await self._semaphore.acquire()
+
+    def release(self):
+        self._semaphore.release()
+
+    async def __aenter__(self):
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        self.release()
+        return False
+
+
+==================================================
+FILE: services/downloader/worker_service.py
+==================================================
+
+"""SI VIDEO DOWNLOADER - persistent queue worker pool."""
+import asyncio
+import inspect
+
+from config.settings import get_settings
+from services.downloader.download_manager import (
+    initialize_download_database,
+    claim_next_job,
+    fail_download_job,
+)
+
+
+class DownloadWorkerPool:
+    def __init__(
+        self,
+        concurrency=2,
+        db_path=None,
+        processor=None,
+        progress_callback=None,
+    ):
+        if not isinstance(concurrency, int) or concurrency < 1:
+            raise ValueError("Concurrency must be a positive integer")
+
+        if progress_callback is not None and not callable(progress_callback):
+            raise TypeError("progress_callback must be callable")
+
+        settings = get_settings()

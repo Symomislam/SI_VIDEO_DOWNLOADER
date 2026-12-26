@@ -1,0 +1,73 @@
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+
+def verification_keyboard(channels):
+    rows = []
+
+    icons = {
+        "SI TEAM OFFICIAL": "📢",
+        "CAPTION BOX": "📝",
+        "SI PROFILE PIC": "🖼️",
+        "SI CYBER TEAM": "🛡️",
+    }
+
+    for channel in channels:
+        name = channel["channel_name"]
+        emoji = icons.get(name, "🌐")
+
+        rows.append([
+            InlineKeyboardButton(
+                text=f"{emoji} 〢 JOIN {name}",
+                url=channel["channel_link"]
+            )
+        ])
+
+    rows.append([
+        InlineKeyboardButton(
+            text="💠 〢 VERIFY MEMBERSHIP",
+            callback_data="verify_channels"
+        )
+    ])
+
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+
+def premium_welcome():
+    return (
+        "<b>🚀 SI VIDEO DOWNLOADER</b>\n"
+        "<b>━━━━━━━━━━━━━━━━━━</b>\n"
+        "<b>🌟 WELCOME TO SI TEAM!</b>\n\n"
+        "স্বাগতম! তোমাকে SI VIDEO DOWNLOADER-এ "
+        "পেয়ে আমরা আনন্দিত। ❤️\n\n"
+        "<i>Your Smart Media Download Experience Starts Here!</i>\n\n"
+        "🎬 <b>Smart Media Experience</b>\n"
+        "⚡ <b>Fast &amp; Easy Access</b>\n"
+        "🔐 <b>Secure Membership System</b>\n\n"
+        "<b>━━━━━━━━━━━━━━━━━━</b>\n"
+        "💎 <b>POWERED BY SI TEAM</b>"
+    )
+
+
+def premium_verification_message():
+    return (
+        "🔐 <b>CHANNEL MEMBERSHIP VERIFICATION</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        "প্রিয় ব্যবহারকারী, বটের সব সুবিধা ব্যবহার করতে "
+        "নিচের Required Channel-গুলোতে সদস্য হতে হবে। ❤️\n\n"
+        "📌 আগে থেকেই কোনো চ্যানেলে Join থাকলে আবার "
+        "Join করার প্রয়োজন নেই।\n\n"
+        "<i>Join all remaining channels and verify your membership.</i>\n\n"
+        "👇 <b>JOIN THE CHANNELS BELOW</b>"
+    )
+
+
+def premium_success_message():
+    return (
+        "🎉 <b>VERIFICATION SUCCESSFUL!</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        "অভিনন্দন! তোমার Channel Membership সফলভাবে যাচাই হয়েছে। ❤️\n\n"
+        "🚀 এখন তুমি SI VIDEO DOWNLOADER-এর সুবিধাগুলো "
+        "ব্যবহার করতে পারবে।\n\n"
+        "<i>Welcome aboard! Enjoy your smart download experience.</i>\n\n"
+        "💎 <b>POWERED BY SI TEAM</b>"
+    )

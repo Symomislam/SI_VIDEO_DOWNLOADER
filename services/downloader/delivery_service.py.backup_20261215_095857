@@ -1,0 +1,97 @@
+"""SI VIDEO DOWNLOADER - Telegram file delivery coordinator."""
+
+from pathlib import Path
+from aiogram.types import FSInputFile
+
+
+class TelegramDownloadCoordinator:
+    def __init__(self, progress_service):
+        self.progress_service = progress_service
+        self._deliveries = {}
+
+    def attach(self, job_id, bot, chat_id, message_id):
+        job_id = int(job_id)
+        self.progress_service.attach(
+            job_id, bot, chat_id, message_id
+        )
+        self._deliveries[job_id] = {
+            "bot": bot,
+            "chat_id": chat_id,
+            "message_id": message_id,
+        }
+
+    def detach(self, job_id):
+        job_id = int(job_id)
+        self._deliveries.pop(job_id, None)
+        return self.progress_service.detach(job_id)
+
+    async def _send_completed_file(self, job_id, data, entry):
+        file_path = Path(str(data.get("file_path") or ""))
+
+        if not file_path.is_file() or file_path.stat().st_size <= 0:
+            raise FileNotFoundError("Completed download file is missing or empty.")
+
+        upload = FSInputFile(str(file_path))
+        caption = (
+            "💎 SI VIDEO DOWNLOADER\n"
+            "✅ Download completed successfully.\n"
+            "⚡ Powered by SI TEAM"
+        )
+
+        if file_path.suffix.lower() == ".mp4":
+            await entry["bot"].send_video(
+                chat_id=entry["chat_id"],
+                video=upload,
+                caption=caption,
+            )
+        else:
+            await entry["bot"].send_document(
+                chat_id=entry["chat_id"],
+                document=upload,
+                caption=caption,
+            )
+
+    async def handle_progress(self, data):
+        if not isinstance(data, dict):
+            return False
+
+        try:
+            job_id = int(data["job_id"])
+        except (KeyError, TypeError, ValueError):
+            return False
+
+        status = str(data.get("status") or "running").lower()
+
+        progress_updated = await self.progress_service.handle_progress(data)
+
+        if status != "completed":
+            return progress_updated
+
+        entry = self._deliveries.get(job_id)
+        if entry is None:
+            return progress_updated
+
+        try:
+            await self._send_completed_file(job_id, data, entry)
+            return True
+        except Exception as exc:
+            # Download remains completed; delivery failure is reported separately.
+            try:
+                await entry["bot"].edit_message_text(
+                    chat_id=entry["chat_id"],
+                    message_id=entry["message_id"],
+                    text=(
+                        "✦ SI VIDEO DOWNLOADER ✦\n\n"
+                        "✅ DOWNLOAD COMPLETED\n"
+                        "⚠️ TELEGRAM DELIVERY FAILED\n\n"
+                        "The file was downloaded, but Telegram could not "
+                        "deliver it.\n"
+                        f"Reason: {str(exc)[:500]}\n\n"
+                        "✦ SI TEAM ✦"
+                    ),
+                )
+            except Exception:
+                pass
+            return False
+        finally:
+            self.detach(job_id)

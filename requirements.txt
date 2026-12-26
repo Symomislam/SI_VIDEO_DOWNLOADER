@@ -1,0 +1,10 @@
+# SI VIDEO DOWNLOADER - Verified Python dependencies
+aiogram==3.34.0
+pydantic==2.12.5
+pydantic-core==2.41.5
+python-dotenv==1.2.4
+aiohttp==3.14.5
+aiosqlite==0.22.1
+aiofiles==25.1.0
+Pillow==13.0.0
+cryptography==48.0.1

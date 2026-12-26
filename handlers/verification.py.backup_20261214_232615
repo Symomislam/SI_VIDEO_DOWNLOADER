@@ -1,0 +1,125 @@
+from aiogram import Router, F, Bot
+from aiogram.filters import Command
+from aiogram.types import Message, CallbackQuery
+from config.settings import get_settings
+from services.verification.channel_service import (
+    check_user_membership, is_owner, list_active_channels,
+    add_required_channel, remove_required_channel
+)
+from keyboards.verification import verification_keyboard
+
+router = Router(name="channel_verification")
+
+async def show_membership_status(message, bot, user_id):
+    if is_owner(user_id):
+        await message.answer("Owner Access: Verification is not required.")
+        return
+
+    result = await check_user_membership(bot, user_id)
+    if result["ok"]:
+        await message.answer(
+            "সদস্যপদ যাচাই সফল হয়েছে। এখন বট ব্যবহার করতে পারবেন।"
+        )
+        return
+
+    channels = list(result["missing"])
+    known = {c["id"] for c in channels}
+    for item in result["errors"]:
+        channel = item["channel"]
+        if channel["id"] not in known:
+            channels.append(channel)
+
+    if result["errors"]:
+        text = (
+            "কিছু চ্যানেলের Membership যাচাই করা যাচ্ছে না। "
+            "বটের Admin Access পরীক্ষা করুন।"
+        )
+    else:
+        text = (
+            "আপনি যেসব চ্যানেলে আগে থেকেই Join আছেন, সেগুলোতে "
+            "আবার Join করতে হবে না। নিচের বাকি চ্যানেলগুলোতে Join করুন।"
+        )
+
+    await message.answer(
+        text,
+        reply_markup=verification_keyboard(channels)
+    )
+
+@router.message(Command("verify"))
+async def verify_command(message: Message, bot: Bot):
+    if message.from_user:
+        await show_membership_status(message, bot, message.from_user.id)
+
+@router.callback_query(F.data == "verify_channels")
+async def verify_callback(callback: CallbackQuery, bot: Bot):
+    if not callback.from_user:
+        await callback.answer()
+        return
+
+    if is_owner(callback.from_user.id):
+        await callback.answer("Owner Access: No verification required.")
+        return
+
+    result = await check_user_membership(bot, callback.from_user.id)
+
+    if result["ok"]:
+        await callback.answer("Verification successful!", show_alert=True)
+        if callback.message:
+            await callback.message.answer(
+                "সদস্যপদ যাচাই সফল হয়েছে। এখন বট ব্যবহার করতে পারবেন।"
+            )
+        return
+
+    await callback.answer(
+        "সব Required Channel-এ Join থাকা নিশ্চিত করুন।",
+        show_alert=True
+    )
+    if callback.message:
+        await show_membership_status(
+            callback.message, bot, callback.from_user.id
+        )
+
+@router.message(Command("channels"))
+async def owner_channels(message: Message):
+    if not message.from_user or not is_owner(message.from_user.id):
+        return
+    channels = await list_active_channels()
+    if not channels:
+        await message.answer("কোনো Active Required Channel নেই।")
+        return
+    lines = [
+        f"{c['id']}. {c['channel_name']}\n{c['channel_link']}"
+        for c in channels
+    ]
+    await message.answer("ACTIVE REQUIRED CHANNELS\n\n" + "\n\n".join(lines))
+
+@router.message(Command("addchannel"))
+async def owner_add_channel(message: Message):
+    if not message.from_user or not is_owner(message.from_user.id):
+        return
+    raw = (message.text or "").partition(" ")[2]
+    parts = [p.strip() for p in raw.split("|", 1)]
+    if len(parts) != 2:
+        await message.answer(
+            "ব্যবহার: /addchannel Channel Name | https://t.me/channelname"
+        )
+        return
+    try:
+        row_id = await add_required_channel(parts[0], parts[1])
+        await message.answer(f"চ্যানেল যুক্ত হয়েছে। ID: {row_id}")
+    except Exception as exc:
+        await message.answer(f"চ্যানেল যুক্ত করা যায়নি: {exc}")
+
+@router.message(Command("removechannel"))
+async def owner_remove_channel(message: Message):
+    if not message.from_user or not is_owner(message.from_user.id):
+        return
+    raw = (message.text or "").partition(" ")[2].strip()
+    if not raw.isdigit():
+        await message.answer("ব্যবহার: /removechannel ID")
+        return
+    removed = await remove_required_channel(int(raw))
+    await message.answer(
+        "চ্যানেলটি নিষ্ক্রিয় করা হয়েছে।" if removed
+        else "এই ID-তে কোনো Active Channel পাওয়া যায়নি।"
+    )

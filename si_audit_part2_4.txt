@@ -1,0 +1,460 @@
+            return {"ok": False, "reason": "output_missing"}
+
+        resolved_file = output_file.resolve()
+        try:
+            resolved_file.relative_to(temp_dir)
+        except ValueError:
+            raise RuntimeError("Downloader output escaped its temporary folder")
+
+        if resolved_file.stat().st_size <= 0:
+            raise RuntimeError("Downloaded file is empty")
+
+        final_dir.mkdir(parents=True, exist_ok=True)
+        destination = final_dir / resolved_file.name
+        if destination.exists():
+            destination = final_dir / (
+                resolved_file.stem + "_" + str(job_id) + resolved_file.suffix
+            )
+
+        shutil.move(str(resolved_file), str(destination))
+
+        completed = await complete_download_job(
+            job_id, str(destination), database
+        )
+        if not completed:
+            destination.unlink(missing_ok=True)
+            raise RuntimeError("Job state changed before completion")
+
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+        await _notify(progress_callback, {
+            "job_id": job_id,
+            "status": "completed",
+            "file_path": str(destination),
+        })
+
+        return {
+            "ok": True,
+            "job_id": job_id,
+            "file_path": str(destination),
+            "status": "completed",
+        }
+
+    except asyncio.CancelledError:
+        if process is not None:
+            await _stop_process(process)
+        await _set_cancelled(job_id, database)
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
+
+    except Exception as exc:
+        if process is not None:
+            await _stop_process(process)
+        await fail_download_job(job_id, str(exc), database)
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        return {
+            "ok": False,
+            "reason": "engine_error",
+            "error": str(exc)[:1000],
+        }
+
+
+==================================================
+FILE: services/downloader/download_manager.py
+==================================================
+import aiosqlite
+from pathlib import Path
+from config.settings import get_settings
+
+def _db_path(db_path=None):
+    return str(db_path or get_settings().database_path)
+
+async def initialize_download_database(db_path=None):
+    path = _db_path(db_path)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    async with aiosqlite.connect(path) as db:
+        await db.execute("""
+        CREATE TABLE IF NOT EXISTS si_download_jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            platform TEXT NOT NULL,
+            source_url TEXT NOT NULL,
+            quality TEXT,
+            status TEXT NOT NULL DEFAULT 'queued',
+            progress REAL NOT NULL DEFAULT 0,
+            downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+            total_bytes INTEGER,
+            speed REAL,
+            eta INTEGER,
+            file_path TEXT,
+            error_message TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            started_at TEXT,
+            completed_at TEXT,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""")
+        await db.execute("""
+        CREATE INDEX IF NOT EXISTS idx_si_jobs_user_created
+        ON si_download_jobs(user_id, created_at)""")
+        await db.execute("""
+        CREATE INDEX IF NOT EXISTS idx_si_jobs_queue
+        ON si_download_jobs(status, created_at, id)""")
+        await db.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_si_jobs_no_duplicate
+        ON si_download_jobs(user_id, source_url)
+        WHERE status IN ('queued','running','cancel_requested')""")
+        await db.commit()
+
+async def create_download_job(user_id, platform, source_url, quality=None, db_path=None):
+    if not isinstance(user_id, int) or user_id <= 0:
+        raise ValueError("Invalid user ID")
+    if not str(platform).strip() or not str(source_url).strip():
+        raise ValueError("Platform and URL are required")
+    async with aiosqlite.connect(_db_path(db_path)) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        async with db.execute("""
+            SELECT id,status FROM si_download_jobs
+            WHERE user_id=? AND source_url=?
+            AND status IN ('queued','running','cancel_requested')
+            LIMIT 1
+        """, (user_id, str(source_url).strip())) as cur:
+            old = await cur.fetchone()
+        if old:
+            await db.commit()
+            return {"created":False,"duplicate":True,"job_id":old[0],"status":old[1]}
+        cur = await db.execute("""
+            INSERT INTO si_download_jobs(user_id,platform,source_url,quality,status)
+            VALUES(?,?,?,?,'queued')
+        """, (user_id, str(platform).strip().lower(), str(source_url).strip(), quality))
+        jid = cur.lastrowid
+        await db.commit()
+        return {"created":True,"duplicate":False,"job_id":jid,"status":"queued"}
+
+async def get_download_job(job_id, db_path=None):
+    async with aiosqlite.connect(_db_path(db_path)) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM si_download_jobs WHERE id=?", (job_id,)) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+async def list_user_jobs(user_id, limit=20, db_path=None):
+    limit = max(1, min(int(limit), 100))
+    async with aiosqlite.connect(_db_path(db_path)) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("""
+            SELECT * FROM si_download_jobs WHERE user_id=?
+            ORDER BY id DESC LIMIT ?
+        """, (user_id, limit)) as cur:
+            return [dict(x) for x in await cur.fetchall()]
+
+async def queue_position(job_id, db_path=None):
+    async with aiosqlite.connect(_db_path(db_path)) as db:
+        async with db.execute(
+            "SELECT created_at,id,status FROM si_download_jobs WHERE id=?", (job_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        if not row or row[2] != "queued":
+            return None
+        async with db.execute("""
+            SELECT COUNT(*) FROM si_download_jobs
+            WHERE status='queued' AND
+            (created_at<? OR (created_at=? AND id<=?))
+        """, (row[0],row[0],row[1])) as cur:
+            return (await cur.fetchone())[0]
+
+async def claim_next_job(db_path=None):
+    async with aiosqlite.connect(_db_path(db_path)) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        async with db.execute("""
+            SELECT id FROM si_download_jobs WHERE status='queued'
+            ORDER BY created_at,id LIMIT 1
+        """) as cur:
+            row = await cur.fetchone()
+        if not row:
+            await db.commit()
+            return None
+        jid = row[0]
+        await db.execute("""
+            UPDATE si_download_jobs SET status='running',
+            started_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
+            WHERE id=? AND status='queued'
+        """, (jid,))
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM si_download_jobs WHERE id=?", (jid,)) as cur:
+            result = await cur.fetchone()
+        await db.commit()
+        return dict(result) if result else None
+
+async def update_download_progress(job_id, downloaded_bytes, total_bytes=None,
+                                   speed=None, eta=None, db_path=None):
+    downloaded = max(0, int(downloaded_bytes))
+    total = int(total_bytes) if total_bytes and int(total_bytes)>0 else None
+    progress = min(100.0, downloaded*100.0/total) if total else 0.0
+    async with aiosqlite.connect(_db_path(db_path)) as db:
+        cur = await db.execute("""
+            UPDATE si_download_jobs SET downloaded_bytes=?,total_bytes=?,
+            progress=?,speed=?,eta=?,updated_at=CURRENT_TIMESTAMP
+            WHERE id=? AND status='running'
+        """, (downloaded,total,progress,speed,eta,job_id))
+        await db.commit()
+        return cur.rowcount > 0
+
+async def complete_download_job(job_id, file_path, db_path=None):
+    async with aiosqlite.connect(_db_path(db_path)) as db:
+        cur = await db.execute("""
+            UPDATE si_download_jobs SET status='completed',progress=100,
+            file_path=?,completed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
+            WHERE id=? AND status='running'
+        """, (str(file_path),job_id))
+        await db.commit()
+        return cur.rowcount > 0
+
+async def fail_download_job(job_id, error_message, db_path=None):
+    async with aiosqlite.connect(_db_path(db_path)) as db:
+        cur = await db.execute("""
+            UPDATE si_download_jobs SET status='failed',error_message=?,
+            completed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
+            WHERE id=? AND status IN ('running','queued')
+        """, (str(error_message or "Unknown error")[:1000],job_id))
+        await db.commit()
+        return cur.rowcount > 0
+
+async def cancel_download_job(job_id, user_id, db_path=None):
+    async with aiosqlite.connect(_db_path(db_path)) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        async with db.execute("""
+            SELECT status FROM si_download_jobs WHERE id=? AND user_id=?
+        """, (job_id,user_id)) as cur:
+            row = await cur.fetchone()
+        if not row:
+            await db.commit()
+            return {"ok":False,"reason":"not_found"}
+        if row[0] == "queued":
+            status = "cancelled"
+        elif row[0] == "running":
+            status = "cancel_requested"
+        else:
+            await db.commit()
+            return {"ok":False,"reason":"not_cancellable","status":row[0]}
+        await db.execute("""
+            UPDATE si_download_jobs SET status=?,updated_at=CURRENT_TIMESTAMP
+            WHERE id=? AND user_id=?
+        """, (status,job_id,user_id))
+        await db.commit()
+        return {"ok":True,"status":status}
+
+async def recover_interrupted_jobs(db_path=None):
+    async with aiosqlite.connect(_db_path(db_path)) as db:
+        await db.execute("""
+            UPDATE si_download_jobs SET status='queued',started_at=NULL,
+            updated_at=CURRENT_TIMESTAMP WHERE status='running'
+        """)
+        cur = await db.execute("""
+            UPDATE si_download_jobs SET status='cancelled',
+            completed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
+            WHERE status='cancel_requested'
+        """)
+        await db.commit()
+        return cur.rowcount
+
+
+==================================================
+FILE: services/downloader/format_selector.py
+==================================================
+"""Real available quality and format selection for SI VIDEO DOWNLOADER."""
+
+def _size(value):
+    try:
+        number = int(value)
+        return number if number > 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _height(value):
+    try:
+        number = int(value)
+        return number if number > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def build_quality_options(media_info):
+    """
+    Build options exclusively from formats actually returned by yt-dlp.
+    No artificial resolutions or formats are generated.
+    """
+    raw_formats = media_info.get("formats") or []
+    grouped = {}
+
+    for item in raw_formats:
+        if not isinstance(item, dict):
+            continue
+
+        height = _height(item.get("height"))
+        format_id = str(item.get("format_id") or "").strip()
+        ext = str(item.get("ext") or "").lower().strip()
+
+        if height is None or not format_id:
+            continue
+
+        has_audio = bool(item.get("has_audio"))
+        size = _size(item.get("filesize"))
+
+        candidate = {
+            "height": height,
+            "format_id": format_id,
+            "ext": ext,
+            "has_audio": has_audio,
+            "filesize": size or None,
+        }
+
+        # Prefer MP4, then formats containing audio, then known file size.
+        score = (
+            ext == "mp4",
+            has_audio,
+            size > 0,
+            size,
+        )
+
+        current = grouped.get(height)
+        if current is None or score > current["_score"]:
+            candidate["_score"] = score
+            grouped[height] = candidate
+
+    options = []
+
+    for height in sorted(grouped):
+        item = dict(grouped[height])
+        item.pop("_score", None)
+
+        item["label"] = f"{height}p"
+        item["format"] = item["ext"] or "unknown"
+
+        if item["has_audio"]:
+            item["format_selector"] = item["format_id"]
+        else:
+            item["format_selector"] = (
+                item["format_id"] + "+bestaudio"
+            )
+
+        options.append(item)
+
+    return options
+
+
+def get_quality_labels(media_info):
+    """Return only actual available resolution labels."""
+    return [item["label"] for item in build_quality_options(media_info)]
+
+
+def get_quality_option(media_info, height):
+    """Find one real available quality; return None if unavailable."""
+    try:
+        requested = int(height)
+    except (TypeError, ValueError):
+        return None
+
+    for item in build_quality_options(media_info):
+        if item["height"] == requested:
+            return item
+
+    return None
+
+
+def get_format_summary(media_info):
+    """Summarize actual video extensions found in source formats."""
+    extensions = set()
+
+    for item in media_info.get("formats") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("ext") and item.get("height"):
+            extensions.add(str(item["ext"]).lower())
+
+    return sorted(extensions)
+
+
+==================================================
+FILE: services/downloader/link_validator.py
+==================================================
+import ipaddress
+import re
+from urllib.parse import urlsplit
+
+class LinkValidationError(ValueError):
+    pass
+
+def validate_video_url(url: str) -> str:
+    """
+    Perform initial URL safety checks.
+    This does not bypass login, private-content, or platform restrictions.
+    """
+    if not isinstance(url, str):
+        raise LinkValidationError("A valid URL is required.")
+
+    url = url.strip()
+    if not url or len(url) > 4096:
+        raise LinkValidationError("URL is empty or too long.")
+
+    if any(ord(ch) < 32 for ch in url):
+        raise LinkValidationError("URL contains invalid control characters.")
+
+    try:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+    except ValueError as exc:
+        raise LinkValidationError("Malformed URL.") from exc
+
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise LinkValidationError("Only HTTP and HTTPS links are allowed.")
+
+    if not host or not re.fullmatch(r"[a-zA-Z0-9.-]+", host):
+        raise LinkValidationError("Invalid URL hostname.")
+
+    if parsed.username is not None or parsed.password is not None:
+        raise LinkValidationError("URLs containing embedded credentials are blocked.")
+
+    if port not in (None, 80, 443):
+        raise LinkValidationError("Non-standard URL ports are blocked.")
+
+    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+        raise LinkValidationError("Local network addresses are blocked.")
+
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+
+    if address is not None and (
+        address.is_private or address.is_loopback or address.is_link_local
+        or address.is_reserved or address.is_multicast or address.is_unspecified
+    ):
+        raise LinkValidationError("Private or reserved IP addresses are blocked.")
+
+    return url
+
+
+==================================================
+FILE: services/downloader/media_info.py
+==================================================
+import asyncio
+from typing import Any
+
+from services.downloader.link_validator import validate_video_url
+from services.downloader.platform_detector import detect_platform
+
+class MediaInfoError(RuntimeError):
+    pass
+
+def _extract(url: str) -> dict[str, Any]:
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise MediaInfoError(
+            "yt-dlp is not installed. Install it with: pip install yt-dlp"
+        ) from exc
+
+    options = {
+        "quiet": True,

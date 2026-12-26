@@ -1,0 +1,137 @@
+"""SI VIDEO DOWNLOADER - premium RGB progress display."""
+
+RGB_DOTS = (
+    "🔴", "🟠", "🟡", "🟢", "🔵",
+    "🟣", "🩷", "❤️", "💛", "💚",
+    "🩵", "💙", "💜", "🤍", "🧡",
+    "💗", "💖", "💎", "🌈", "✨",
+)
+DIM_DOT = "⚫"
+SEGMENT_COUNT = 20
+SEGMENT_PERCENT = 5
+
+
+def _number(value):
+    try:
+        result = float(value)
+        if result < 0:
+            return None
+        return result
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def format_bytes(value):
+    number = _number(value)
+    if number is None:
+        return "Unknown"
+
+    units = ("B", "KB", "MB", "GB", "TB")
+    index = 0
+    while number >= 1024 and index < 4:
+        number /= 1024
+        index += 1
+
+    return (
+        f"{int(number)} {units[index]}"
+        if index == 0
+        else f"{number:.2f} {units[index]}"
+    )
+
+
+def format_speed(value):
+    number = _number(value)
+    return "Calculating..." if number is None else format_bytes(number) + "/s"
+
+
+def format_eta(value):
+    number = _number(value)
+    if number is None:
+        return "Calculating..."
+
+    seconds = int(number)
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+
+    return (
+        f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+        if hours else f"{minutes:02d}:{seconds:02d}"
+    )
+
+
+def calculate_progress(data):
+    downloaded = _number(data.get("downloaded_bytes"))
+    total = _number(data.get("total_bytes"))
+    downloaded = downloaded or 0
+
+    # A successful engine completion is authoritative.
+    if str(data.get("status", "")).lower() == "completed":
+        return {
+            "known": True,
+            "percentage": 100.0,
+            "active_dots": 20,
+            "downloaded_bytes": int(downloaded),
+            "total_bytes": int(total) if total and total > 0 else None,
+        }
+
+    if total is None or total <= 0:
+        return {
+            "known": False,
+            "percentage": None,
+            "active_dots": 0,
+            "downloaded_bytes": int(downloaded),
+            "total_bytes": None,
+        }
+
+    percentage = max(0.0, min(100.0, downloaded * 100 / total))
+
+    return {
+        "known": True,
+        "percentage": percentage,
+        "active_dots": min(20, int(percentage / 5)),
+        "downloaded_bytes": int(downloaded),
+        "total_bytes": int(total),
+    }
+
+
+def render_progress_dots(data):
+    active = calculate_progress(data)["active_dots"]
+    return "".join(
+        RGB_DOTS[i] if i < active else DIM_DOT
+        for i in range(SEGMENT_COUNT)
+    )
+
+
+def render_progress_message(data):
+    result = calculate_progress(data)
+
+    percent = (
+        f'{result["percentage"]:.1f}%'
+        if result["known"] else "Calculating..."
+    )
+
+    total = (
+        format_bytes(result["total_bytes"])
+        if result["total_bytes"] is not None else "Unknown"
+    )
+
+    status = str(data.get("status") or "running").upper()
+
+    return "\n".join((
+        "✦ SI VIDEO DOWNLOADER ✦",
+        "PREMIUM DOWNLOAD ENGINE",
+        "",
+        "STATUS: " + status,
+        "PROGRESS: " + percent,
+        render_progress_dots(data),
+        "",
+        "⚡ SPEED: " + format_speed(data.get("speed")),
+        "📥 DOWNLOADED: " + format_bytes(result["downloaded_bytes"]),
+        "📦 TOTAL SIZE: " + total,
+        "⏳ TIME LEFT: " + (
+            "00:00" if status == "COMPLETED"
+            else format_eta(data.get("eta"))
+        ),
+        "",
+        "✦ SI TEAM ✦",
+    ))

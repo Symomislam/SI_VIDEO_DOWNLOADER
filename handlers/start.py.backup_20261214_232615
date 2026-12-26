@@ -1,0 +1,64 @@
+from aiogram import Router, Bot
+from aiogram.filters import Command
+from aiogram.types import Message
+from services.user_service import register_user
+from services.verification.channel_service import (
+    check_user_membership, is_owner, list_active_channels
+)
+from keyboards.verification import verification_keyboard
+
+router = Router(name="start_handler")
+
+@router.message(Command("start"))
+async def start_command(message: Message, bot: Bot):
+    user = message.from_user
+    if user is None:
+        return
+
+    await register_user(
+        user_id=user.id,
+        username=user.username,
+        first_name=user.first_name
+    )
+
+    # Owner gets direct access without verification UI or membership checks.
+    if is_owner(user.id):
+        await message.answer(
+            "স্বাগতম Owner!\n\n"
+            "SI VIDEO DOWNLOADER-এর Owner Access সক্রিয়।\n"
+            "Powered by SI TEAM"
+        )
+        return
+
+    result = await check_user_membership(bot, user.id)
+
+    if not result["ok"]:
+        channels = list(result["missing"])
+        known = {c["id"] for c in channels}
+        for item in result["errors"]:
+            channel = item["channel"]
+            if channel["id"] not in known:
+                channels.append(channel)
+
+        text = (
+            "স্বাগতম SI VIDEO DOWNLOADER-এ!\n\n"
+            "আপনি আগে থেকেই যেসব Required Channel-এ Join আছেন, "
+            "সেগুলোতে আবার Join করতে হবে না।\n"
+            "নিচে শুধু বাকি চ্যানেলগুলো দেখানো হয়েছে। "
+            "Join করার পর VERIFY MEMBERSHIP চাপুন।"
+        )
+        if result["errors"]:
+            text += "\n\nকিছু চ্যানেল যাচাই করা যাচ্ছে না। বটের Admin Access পরীক্ষা করুন।"
+
+        await message.answer(
+            text,
+            reply_markup=verification_keyboard(channels)
+        )
+        return
+
+    await message.answer(
+        "স্বাগতম SI VIDEO DOWNLOADER-এ!\n\n"
+        "ডাউনলোড সুবিধা দেখতে /help ব্যবহার করুন।\n"
+        "ভাষা পরিবর্তন করতে /language ব্যবহার করুন।\n\n"
+        "Powered by SI TEAM"
+    )
